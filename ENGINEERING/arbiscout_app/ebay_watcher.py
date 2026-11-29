@@ -150,13 +150,27 @@ def run_refine_thread(folder, downloads, staging, output, keys=None):
             keys_path.write_text(json.dumps({"keys": sorted(keys)}, indent=2) + "\n",
                                  encoding="utf-8")
             args += ["--keys-file", str(keys_path)]
-        proc = subprocess.run(
-            args, cwd=str(Path(__file__).resolve().parent), capture_output=True, text=True,
-            timeout=900)
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or "LLM refinement failed").strip()
-            raise RuntimeError(detail[-500:])
-        lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        proc = subprocess.Popen(
+            args, cwd=str(Path(__file__).resolve().parent), stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, bufsize=1)
+        killer = threading.Timer(900, proc.kill)
+        killer.start()
+        output_lines = []
+        try:
+            for line in proc.stdout or []:
+                line = line.rstrip()
+                if line.startswith("PROGRESS "):
+                    with LOCK:
+                        REFINE["message"] = line[9:][:300]
+                elif line:
+                    output_lines.append(line)
+            code = proc.wait()
+        finally:
+            killer.cancel()
+        if code != 0:
+            detail = ("LLM refinement failed" if not output_lines else output_lines[-1])[:500]
+            raise RuntimeError(detail)
+        lines = [line for line in output_lines if line.strip()]
         result = json.loads(lines[-1]) if lines else {}
         message = (f"Refined: {result.get('exact', 0)} exact / "
                    f"{result.get('removed', 0)} removed")

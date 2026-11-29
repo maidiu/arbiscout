@@ -29,6 +29,12 @@ class LLMRefineTests(unittest.TestCase):
         self.assertEqual(verdicts[("r", "2")]["verdict"], "UNKNOWN")
         self.assertNotIn(("r", "999"), verdicts)
 
+    def test_build_jobs_splits_by_listing_count(self):
+        retailers = [{"retailer_id": "r", "retailer": {"title": "X"},
+                      "listings": [{"item_id": str(i), "title": "T"} for i in range(5)]}]
+        jobs = llm_refine.build_jobs(retailers, 100000, 2)
+        self.assertEqual([len(job["retailers"][0]["listings"]) for job in jobs], [2, 2, 1])
+
     def test_refine_filters_wrong_config_and_used(self):
         now = datetime.now(timezone.utc).isoformat()
         product = {

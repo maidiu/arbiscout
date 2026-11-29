@@ -37,7 +37,7 @@ The 48 HOLD sources emit no products and have no invented selectors, endpoints o
 ## Verification
 
 - Root tests: `python3 -m unittest discover -s tests` — **5 passed**.
-- App tests: `python3 -m unittest discover -s ENGINEERING/arbiscout_app/tests` — **60 executed, 59 passed, 1 skipped**.
+- App tests: `python3 -m unittest discover -s ENGINEERING/arbiscout_app/tests` — **61 executed, 60 passed, 1 skipped**.
 - Workroom validator: `python3 CONTROL_ROOM/RETAILER_EXPANSION/20261117_R1/scripts/validate_and_render.py --check` — **PASS, 54 treatment files**.
 - `git diff --check` — clean at the treatment commit.
 

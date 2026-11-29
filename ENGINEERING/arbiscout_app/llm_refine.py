@@ -14,7 +14,7 @@ import os
 import re
 import ssl
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -29,7 +29,7 @@ except ImportError:
     SSL_CONTEXT = ssl.create_default_context()
 
 ROOT = Path(__file__).resolve().parent
-PROMPT_VERSION = "retailer-identity-v2"
+PROMPT_VERSION = "retailer-identity-v3"
 ALLOWED_VERDICTS = {"EXACT_MATCH", "WRONG_CONFIG", "WRONG_MODEL",
                     "USED_OR_REFURB", "PARTS_OR_DAMAGED", "UNKNOWN"}
 USED_RE = re.compile(r"\b(?:used|pre[ -]?owned|refurbished|renewed|open[ -]?box|"
@@ -49,10 +49,9 @@ USER_RULES = (
     "the condition is comparable. Reject WRONG_MODEL, WRONG_CONFIG (RAM, storage, CPU/GPU, "
     "screen, bundle, quantity), USED_OR_REFURB when the retailer offer is new, PARTS_OR_DAMAGED, "
     "and UNKNOWN when evidence is insufficient. Echo retailer_id and item_id exactly. "
-    'Return {"listings":[{"retailer_id":"...","item_id":"...",'
+    'Return only {"listings":[{"retailer_id":"...","item_id":"...",'
     '"verdict":"EXACT_MATCH|WRONG_CONFIG|WRONG_MODEL|USED_OR_REFURB|'
-    'PARTS_OR_DAMAGED|UNKNOWN","confidence":0.0,"reason":"...",'
-    '"attributes":{"model":null,"ram":null,"storage":null,"condition":null}}]}.'
+    'PARTS_OR_DAMAGED|UNKNOWN","confidence":0.0}]}. Do not include reasons or attributes.'
 )
 
 
@@ -199,18 +198,29 @@ def payload_chars(retailers):
                           ensure_ascii=False))
 
 
-def build_jobs(retailers, max_chars):
+def build_jobs(retailers, max_chars, max_listings=120):
     if not retailers:
         return []
-    if payload_chars(retailers) <= max_chars:
-        return [{"retailers": retailers}]
+    expanded = []
+    for item in retailers:
+        listings = item.get("listings", [])
+        for start in range(0, len(listings), max_listings):
+            expanded.append({**item, "listings": listings[start:start + max_listings]})
     jobs = []
     current = []
-    for item in retailers:
+    current_count = 0
+    for item in expanded:
+        count = len(item.get("listings", []))
+        if current and (payload_chars(current + [item]) > max_chars
+                        or current_count + count > max_listings):
+            jobs.append({"retailers": current})
+            current = []
+            current_count = 0
         if payload_chars([item]) > max_chars:
             if current:
                 jobs.append({"retailers": current})
                 current = []
+                current_count = 0
             chunk = []
             for listing in item.get("listings", []):
                 trial = {**item, "listings": chunk + [listing]}
@@ -221,12 +231,8 @@ def build_jobs(retailers, max_chars):
             if chunk:
                 jobs.append({"retailers": [{**item, "listings": chunk}]})
             continue
-        trial = current + [item]
-        if current and payload_chars(trial) > max_chars:
-            jobs.append({"retailers": current})
-            current = [item]
-        else:
-            current = trial
+        current.append(item)
+        current_count += count
     if current:
         jobs.append({"retailers": current})
     return jobs
@@ -287,7 +293,7 @@ def write_top10(output, records, receipt):
 
 
 def refine(output, model, base_url, api_key, min_confidence=0.8, max_listings=500,
-           only_keys=None, max_input_chars=80000):
+           only_keys=None, max_input_chars=80000, max_listings_per_job=120):
     output = Path(output)
     products = load_products(output)
     observations = load_observations(output)
@@ -306,8 +312,25 @@ def refine(output, model, base_url, api_key, min_confidence=0.8, max_listings=50
         except ValueError:
             pass
     by_retailer = {}
+    start = as_of - timedelta(days=30)
+    def sendable(observation):
+        try:
+            sold_at = datetime.fromisoformat(observation.get("sold_at") or "")
+        except ValueError:
+            return False
+        if not start <= sold_at.astimezone(timezone.utc) <= as_of:
+            return False
+        if observation.get("price_status") in ("UNKNOWN_ACCEPTED_OFFER", "AMBIGUOUS_RANGE"):
+            return False
+        value = observation.get("paid_price")
+        if value is None or not 0 < float(value) < 1e7:
+            return False
+        if (observation.get("condition") or "") == "PARTS":
+            return False
+        return True
     for observation in observations:
-        by_retailer.setdefault(observation.get("retailer_key"), []).append(observation)
+        if sendable(observation):
+            by_retailer.setdefault(observation.get("retailer_key"), []).append(observation)
     cache_path = output / "comparisons" / "llm_cache.json"
     cache = load_cache(cache_path)
     only = set(only_keys or [])
@@ -335,10 +358,13 @@ def refine(output, model, base_url, api_key, min_confidence=0.8, max_listings=50
                                    "listings": pending})
         selected.append((key, product, source_observations, retailer))
 
-    jobs = build_jobs(pending_groups, max_input_chars)
+    jobs = build_jobs(pending_groups, max_input_chars, max_listings_per_job)
     input_chars = 0
-    for job in jobs:
+    print(f"PROGRESS Prepared {len(jobs)} LLM job(s) for {sum(len(r.get('listings', [])) for r in pending_groups)} listing(s)", flush=True)
+    for job_index, job in enumerate(jobs, 1):
         input_chars += payload_chars(job["retailers"])
+        listing_count = sum(len(r.get("listings", [])) for r in job["retailers"])
+        print(f"PROGRESS Job {job_index}/{len(jobs)}: {listing_count} listing(s), {payload_chars(job['retailers'])} chars", flush=True)
         payload = call_llm(base_url, api_key, model, job["retailers"])
         valid_pairs = {(r["retailer_id"], listing["item_id"])
                        for r in job["retailers"] for listing in r["listings"]}
@@ -352,6 +378,7 @@ def refine(output, model, base_url, api_key, min_confidence=0.8, max_listings=50
                     "reason": "LLM did not return a verdict", "attributes": {}}
                 ck = cache_key(model, retailer_id, _retailer, listing)
                 cache[ck] = verdict
+        print(f"PROGRESS Job {job_index}/{len(jobs)} complete", flush=True)
 
     records = []
     retailer_reports = []
@@ -515,9 +542,14 @@ def main(argv=None):
         default_chars = int(env("LLM_MAX_INPUT_CHARS") or "80000")
     except ValueError:
         default_chars = 80000
+    try:
+        default_job_listings = int(env("LLM_MAX_LISTINGS_PER_JOB") or "120")
+    except ValueError:
+        default_job_listings = 120
     parser.add_argument("--min-confidence", type=float, default=default_confidence)
     parser.add_argument("--max-listings", type=int, default=500)
     parser.add_argument("--max-input-chars", type=int, default=default_chars)
+    parser.add_argument("--max-listings-per-job", type=int, default=default_job_listings)
     parser.add_argument("--keys-file", help="JSON file containing only the retailer keys to refine")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
@@ -536,7 +568,7 @@ def main(argv=None):
     try:
         summary = refine(Path(args.output), args.model, args.base_url, api_key,
                          args.min_confidence, args.max_listings, only_keys,
-                         args.max_input_chars)
+                         args.max_input_chars, args.max_listings_per_job)
     except Exception as exc:
         print("LLM refinement failed: " + str(exc)[:500], file=sys.stderr)
         return 1

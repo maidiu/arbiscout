@@ -573,7 +573,7 @@ button,.btn{display:inline-block;padding:9px 13px;border-radius:8px;border:0;bac
 .btn.alt{background:#fff;color:#17508d;border:1px solid #b9cce2}.tablewrap{overflow:auto;border:1px solid #e2e8f0;border-radius:11px;background:#fff}
 table{border-collapse:collapse;width:100%;min-width:1500px}th{background:#eaf0f8;font-size:11px;color:#50617a;position:sticky;top:0;padding:10px;text-align:left;white-space:nowrap}
 td{border-top:1px solid #e9edf3;padding:10px;vertical-align:top;font-size:12px}tbody tr:hover{background:#f8fbff}
-td.n{white-space:nowrap;font-variant-numeric:tabular-nums}.item{min-width:260px}.good{color:#08734a;font-weight:750}.bad{color:#8b4626}.wait{color:#9a630e}td select{padding:5px;font-size:11px;max-width:220px}button.reset-llm{padding:2px 6px;font-size:10px;background:#fff;color:#17508d;border:1px solid #b9cce2;border-radius:5px;cursor:pointer}
+td.n{white-space:nowrap;font-variant-numeric:tabular-nums}.item{min-width:240px}.good{color:#08734a;font-weight:750}.bad{color:#8b4626}.wait{color:#9a630e}td select{padding:4px;font-size:11px;max-width:220px}button.reset-llm{padding:2px 6px;font-size:10px;background:#fff;color:#17508d;border:1px solid #b9cce2;border-radius:5px;cursor:pointer}td.ctl{width:125px;min-width:110px;vertical-align:middle}.ctlrow{display:flex;gap:6px;align-items:center;flex-wrap:wrap}.ctlrow select{padding:3px 4px;font-size:10px;max-width:82px}.filecell{max-width:240px;white-space:normal;font-size:11px}.fname{display:block;max-width:230px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.matchcell{max-width:210px}
 small{color:#738197}.money{font-weight:700;white-space:nowrap}.count{color:#6b798c;font-size:13px}.sources{display:flex;gap:8px;flex-wrap:wrap;align-items:center;background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:9px 12px;margin:10px 0}.sources strong{font-size:12px;color:#50617a}.sources label{font-size:13px;color:#2d3f52}
 @media(max-width:760px){.kpis{grid-template-columns:repeat(2,1fr)}}
 </style></head><body>
@@ -721,8 +721,8 @@ function render(){
     const rank=view==='top10'?index+1:(x.fixture_index??'');
     const armed=(state.armed||[]).includes(x.key);
     const llmCell=x.llm_checked
-      ? `<span class="good">POST-LLM</span> <button class="reset-llm" data-key="${esc(x.key)}">Reset</button><br><small>pre ${esc(x.llm_pre_summary||'—')}</small><br><small>post ${esc(x.llm_post_summary||'—')}</small><br><small>${esc(x.llm_summary||'')}</small>`
-      : `<span class="wait">PRE-LLM</span><br><label><input type="checkbox" class="arm" data-key="${esc(x.key)}" ${armed?'checked':''}> arm</label>`;
+      ? `<div class="ctlrow"><span class="badge success">POST</span><button class="reset-llm" data-key="${esc(x.key)}">Reset</button></div>`
+      : `<div class="ctlrow"><span class="badge">PRE</span><label><input type="checkbox" class="arm" data-key="${esc(x.key)}" ${armed?'checked':''}> arm</label></div>`;
     const manual=x.manual_file||'';
     const fileOptions=(state.files||[]).map(f=>`<option value="${esc(f.name)}" ${manual===f.name?'selected':''}>${esc(f.name)}</option>`).join('');
     const matchCell=`<select class="manual" data-key="${esc(x.key)}"><option value="">Auto</option>${fileOptions}</select>`;
@@ -732,7 +732,8 @@ function render(){
       compScopes[x.key]={picked:true,mode};
     }
     const scope=compScopes[x.key];
-    const compsCell=`<label><input type="checkbox" class="comps-pick" data-key="${esc(x.key)}" ${scope.picked?'checked':''}> Fetch</label><br><select class="comps-scope" data-key="${esc(x.key)}"><option value="both" ${scope.mode==='both'?'selected':''}>Both</option><option value="new" ${scope.mode==='new'?'selected':''}>NEW</option><option value="all" ${scope.mode==='all'?'selected':''}>ALL</option></select>`;
+    const compsCell=`<div class="ctlrow"><label><input type="checkbox" class="comps-pick" data-key="${esc(x.key)}" ${scope.picked?'checked':''}> Fetch</label><select class="comps-scope" data-key="${esc(x.key)}"><option value="both" ${scope.mode==='both'?'selected':''}>Both</option><option value="new" ${scope.mode==='new'?'selected':''}>NEW</option><option value="all" ${scope.mode==='all'?'selected':''}>ALL</option></select></div>`;
+    const llmTitle=`pre ${x.llm_pre_summary||'—'}; post ${x.llm_post_summary||'—'}; ${x.llm_summary||''}`;
     const diag=x.diagnostics?`matched ${x.diagnostics.usable??0}; model rejected ${x.diagnostics.model_rejected??0}; condition rejected ${x.diagnostics.condition_rejected??0}; date rejected ${x.diagnostics.date_rejected??0}; unknown offers ${x.diagnostics.unknown_best_offer??0}${x.diagnostics.llm_exact!=null?`; LLM exact ${x.diagnostics.llm_exact}, removed ${x.diagnostics.llm_removed}`:''}`:'';
     return `<tr><td class="n">${rank}</td>
       <td class="item"><a href="${esc(x.retail_url)}" target="_blank" rel="noopener noreferrer"><b>${esc(x.title)}</b></a>${x.source?'<br><small>'+esc(x.source)+'</small>':''}${x.category?'<br><small>'+esc(x.category)+'</small>':''}${x.variant_count>1?'<br><small>'+x.variant_count+' variants</small>':''}${x.kroger_zip?'<br><small>ZIP '+esc(x.kroger_zip)+'</small>':''}</td>
@@ -742,10 +743,10 @@ function render(){
       <td class="n">${x.typical_low==null?'—':usd(x.typical_low)+' – '+usd(x.typical_high)}</td>
       <td class="n">${x.general_low==null?'—':usd(x.general_low)+' – '+usd(x.general_high)}<br><small>median ${usd(x.general_median)} · n=${x.general_sample_count??0}</small></td>
       <td>${vs}</td><td class="n">${x.sample_count??0}</td><td class="obs">${esc(obs)}</td>
-      <td><small>${file}</small><br><small>${esc(x.status||'')}</small><br><small>${esc(x.ebay_status||'')}</small>${diag?'<br><small>'+esc(diag)+'</small>':''}</td>
-      <td>${matchCell}</td>
-      <td>${compsCell}</td>
-      <td>${llmCell}</td>
+      <td class="filecell" title="${esc(diag)}"><span class="fname">${file}</span><br><small>${esc(x.status||'')}</small><br><small>${esc(x.ebay_status||'')}</small></td>
+      <td class="matchcell">${matchCell}</td>
+      <td class="ctl">${compsCell}</td>
+      <td class="ctl" title="${esc(llmTitle)}">${llmCell}</td>
       <td><a class="btn" href="${esc(x.ebay_url)}" target="_blank" rel="noopener noreferrer">Open eBay</a></td></tr>`;
   }).join('')||'<tr><td colspan="20">No candidates match the current filters. Try All dates or a different view.</td></tr>';
 }

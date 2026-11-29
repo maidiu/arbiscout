@@ -26,7 +26,8 @@ import run_test
 
 STATE = {"folder": "", "downloads": "", "staging": "", "output": "",
          "candidates": [], "captured": 0, "total": 0, "pending": [],
-         "armed": [], "files": [], "updated": "", "message": ""}
+         "armed": [], "files": [], "updated": "", "message": "",
+         "message_until": 0}
 REFINE = {"status": "idle", "message": "", "started": None, "finished": None, "result": None}
 ARMED = set()
 MANUAL = {}
@@ -252,8 +253,12 @@ def manual_match_thread(folder, downloads, staging, output, key):
             except (OSError, ValueError):
                 pass
         update_state(folder, downloads, staging, output, [], "Manual match applied")
+        with LOCK:
+            STATE["message_until"] = time.monotonic() + 3
     except Exception as exc:
         update_state(folder, downloads, staging, output, [], "Manual match failed: " + str(exc)[:300])
+        with LOCK:
+            STATE["message_until"] = time.monotonic() + 3
     finally:
         with LOCK:
             REPROCESSING = False
@@ -303,8 +308,12 @@ def reprocess_thread(folder, downloads, staging, output):
                          manual_matches=MANUAL)
         merge_llm_refinement(output)
         update_state(folder, downloads, staging, output, [], "Manual match applied")
+        with LOCK:
+            STATE["message_until"] = time.monotonic() + 3
     except Exception as exc:
         update_state(folder, downloads, staging, output, [], "Manual match failed: " + str(exc)[:300])
+        with LOCK:
+            STATE["message_until"] = time.monotonic() + 3
     finally:
         with LOCK:
             REPROCESSING = False
@@ -424,6 +433,10 @@ def save_armed(output):
 def update_state(folder, downloads, staging, output, pending, message=""):
     data = load_state(output)
     with LOCK:
+        if STATE.get("message_until", 0) > time.monotonic():
+            message = STATE.get("message", "") or message
+        else:
+            STATE["message_until"] = 0
         files = manual_files(folder, downloads)
         for candidate in data.get("candidates", []):
             candidate["manual_file"] = Path(MANUAL.get(candidate.get("key"), "")).name if MANUAL.get(candidate.get("key")) else ""

@@ -21,6 +21,7 @@ import time
 import webbrowser
 from urllib.parse import urlparse
 
+import ebay_comparison as ebay
 import run_test
 
 STATE = {"folder": "", "downloads": "", "staging": "", "output": "",
@@ -183,6 +184,79 @@ def run_refine_thread(folder, downloads, staging, output, keys=None):
         with LOCK:
             REFINE.update({"status": "failed", "message": str(exc)[:500],
                            "finished": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+
+
+def manual_match_thread(folder, downloads, staging, output, key):
+    global REPROCESSING
+    with LOCK:
+        REPROCESSING = True
+        REFINE.update({"status": "idle", "message": "", "started": None,
+                       "finished": None, "result": None})
+        STATE["message"] = "Applying manual match..."
+    try:
+        selection = Path(output) / "selection.json"
+        products = []
+        if selection.is_file():
+            products = json.loads(selection.read_text(encoding="utf-8")).get("products", [])
+        product = next((p for p in products if (p.get("key") or p.get("url") or p.get("title")) == key), None)
+        if not product:
+            raise RuntimeError("Candidate is not in the current selection.")
+        path = MANUAL.get(key)
+        if not path or not Path(path).is_file():
+            raise RuntimeError("Manual HTML file is missing.")
+        html = Path(path).read_text(encoding="utf-8", errors="replace")
+        query = product.get("ebay_query") or product.get("title") or ""
+        observations, status = ebay.parse_ebay_sold_html(html, ebay.search_url(query))
+        comparison = ebay.qualify(product, observations, as_of=datetime.now(timezone.utc))
+        current_path = Path(output) / "comparisons" / "comparisons.json"
+        rows = json.loads(current_path.read_text(encoding="utf-8")) if current_path.is_file() else []
+        existing = next((row for row in rows if row.get("retailer", {}).get("key") == key), {})
+        record = {
+            "retailer": product,
+            "ebay_search_url": existing.get("ebay_search_url") or ebay.search_url(query),
+            "ebay_status": status,
+            "fixture_index": existing.get("fixture_index"),
+            "fixture_file": Path(path).name,
+            "comparison": comparison,
+            "manual_match": True,
+        }
+        replaced = False
+        for index, row in enumerate(rows):
+            if row.get("retailer", {}).get("key") == key:
+                rows[index] = record
+                replaced = True
+                break
+        if not replaced:
+            rows.append(record)
+        current_path.write_text(json.dumps(rows, indent=2, ensure_ascii=False) + "\n",
+                                encoding="utf-8")
+        observations_path = Path(output) / "comparisons" / "sold_observations.json"
+        all_observations = []
+        if observations_path.is_file():
+            try:
+                all_observations = json.loads(observations_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                all_observations = []
+        all_observations = [o for o in all_observations if o.get("retailer_key") != key]
+        all_observations.extend([{**o, "retailer_key": key} for o in observations])
+        observations_path.write_text(json.dumps(all_observations, indent=2, ensure_ascii=False) + "\n",
+                                     encoding="utf-8")
+        llm_path = Path(output) / "comparisons" / "comparisons_llm.json"
+        if llm_path.is_file():
+            try:
+                llm_rows = json.loads(llm_path.read_text(encoding="utf-8"))
+                llm_rows = [row for row in llm_rows
+                            if row.get("retailer", {}).get("key") != key]
+                llm_path.write_text(json.dumps(llm_rows, indent=2, ensure_ascii=False) + "\n",
+                                    encoding="utf-8")
+            except (OSError, ValueError):
+                pass
+        update_state(folder, downloads, staging, output, [], "Manual match applied")
+    except Exception as exc:
+        update_state(folder, downloads, staging, output, [], "Manual match failed: " + str(exc)[:300])
+    finally:
+        with LOCK:
+            REPROCESSING = False
 
 
 def load_manual(output):
@@ -710,8 +784,12 @@ class Handler(BaseHTTPRequestHandler):
                 MANUAL.pop(key, None)
             save_manual(output)
             update_state(folder, downloads, staging, output, [], "Applying manual match...")
-            threading.Thread(target=reprocess_thread,
-                             args=(folder, downloads, staging, output), daemon=True).start()
+            if filename:
+                threading.Thread(target=manual_match_thread,
+                                 args=(folder, downloads, staging, output, key), daemon=True).start()
+            else:
+                threading.Thread(target=reprocess_thread,
+                                 args=(folder, downloads, staging, output), daemon=True).start()
             return self._send(200, json.dumps({"ok": True, "file": filename,
                                                "manual": MANUAL.get(key, "")},
                                               ensure_ascii=False),

@@ -521,7 +521,11 @@ function render(){
       <td><a class="btn" href="${esc(x.ebay_url)}" target="_blank" rel="noopener noreferrer">Open eBay</a></td></tr>`;
   }).join('')||'<tr><td colspan="19">No candidates match the current filters. Try All dates or a different view.</td></tr>';
 }
-async function poll(){try{const r=await fetch('/api/state',{cache:'no-store'});state=await r.json();populateSources();populateCategories();render();}catch(e){}}
+let manualFocused=false;
+$('rows').addEventListener('focusin',e=>{if(e.target.matches('.manual'))manualFocused=true;});
+$('rows').addEventListener('focusout',e=>{if(e.target.matches('.manual'))manualFocused=false;});
+function manualSelectOpen(){return manualFocused||!!(document.activeElement&&document.activeElement.matches&&document.activeElement.matches('select.manual'));}
+async function poll(){if(manualSelectOpen())return;try{const r=await fetch('/api/state',{cache:'no-store'});state=await r.json();populateSources();populateCategories();render();}catch(e){}}
 async function refineStatus(){try{const r=await fetch('/api/refine/status',{cache:'no-store'});const j=await r.json();const running=j.status==='running';$('refineSelected').disabled=running;$('refineNew').disabled=running;$('refineMsg').textContent=running?'Refining…':(j.message||'');if(j.status==='success')poll();}catch(e){}}
 async function runRefine(mode){const r=await fetch('/api/refine',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode})});const j=await r.json();if(j.error)alert(j.error);else $('refineMsg').textContent='Refining…';refineStatus();}
 $('refineSelected').onclick=()=>runRefine('selected');

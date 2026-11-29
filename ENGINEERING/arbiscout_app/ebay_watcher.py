@@ -727,9 +727,12 @@ function render(){
     const fileOptions=(state.files||[]).map(f=>`<option value="${esc(f.name)}" ${manual===f.name?'selected':''}>${esc(f.name)}</option>`).join('');
     const matchCell=`<select class="manual" data-key="${esc(x.key)}"><option value="">Auto</option>${fileOptions}</select>`;
     const modes=x.comps_modes||['new','all'];
-    if(!compScopes[x.key])compScopes[x.key]={new:modes.includes('new'),all:modes.includes('all')};
+    if(!compScopes[x.key]){
+      const mode=modes.includes('new')&&modes.includes('all')?'both':modes.includes('new')?'new':modes.includes('all')?'all':'both';
+      compScopes[x.key]={picked:true,mode};
+    }
     const scope=compScopes[x.key];
-    const compsCell=`<label><input type="checkbox" class="scope-new" data-key="${esc(x.key)}" ${scope.new?'checked':''}> NEW</label><br><label><input type="checkbox" class="scope-all" data-key="${esc(x.key)}" ${scope.all?'checked':''}> ALL</label>`;
+    const compsCell=`<label><input type="checkbox" class="comps-pick" data-key="${esc(x.key)}" ${scope.picked?'checked':''}> Fetch</label><br><select class="comps-scope" data-key="${esc(x.key)}"><option value="both" ${scope.mode==='both'?'selected':''}>Both</option><option value="new" ${scope.mode==='new'?'selected':''}>NEW</option><option value="all" ${scope.mode==='all'?'selected':''}>ALL</option></select>`;
     const diag=x.diagnostics?`matched ${x.diagnostics.usable??0}; model rejected ${x.diagnostics.model_rejected??0}; condition rejected ${x.diagnostics.condition_rejected??0}; date rejected ${x.diagnostics.date_rejected??0}; unknown offers ${x.diagnostics.unknown_best_offer??0}${x.diagnostics.llm_exact!=null?`; LLM exact ${x.diagnostics.llm_exact}, removed ${x.diagnostics.llm_removed}`:''}`:'';
     return `<tr><td class="n">${rank}</td>
       <td class="item"><a href="${esc(x.retail_url)}" target="_blank" rel="noopener noreferrer"><b>${esc(x.title)}</b></a>${x.source?'<br><small>'+esc(x.source)+'</small>':''}${x.category?'<br><small>'+esc(x.category)+'</small>':''}${x.variant_count>1?'<br><small>'+x.variant_count+' variants</small>':''}${x.kroger_zip?'<br><small>ZIP '+esc(x.kroger_zip)+'</small>':''}</td>
@@ -762,13 +765,14 @@ async function refineStatus(){
   catch(e){offline=true;if(pollTimer)clearInterval(pollTimer);if(refineTimer)clearInterval(refineTimer);$('refineMsg').textContent='Results server stopped.';}
 }
 async function runRefine(mode){const r=await fetch('/api/refine',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode})});const j=await r.json();if(j.error)alert(j.error);else $('refineMsg').textContent='Refining…';refineStatus();}
-async function fetchComps(){const scopes={};state.candidates.forEach(c=>{const s=compScopes[c.key]||{new:true,all:true};const modes=[];if(s.new)modes.push('new');if(s.all)modes.push('all');if(modes.length)scopes[c.key]=modes;});if(!Object.keys(scopes).length){alert('Check NEW, ALL, or both for at least one candidate.');return;}if(!confirm('Fetch CompsAPI sold comps using the checked scopes? Each checked condition uses one API request per candidate; LLM checks for those candidates will be cleared.'))return;const r=await fetch('/api/comps',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({scopes})});const j=await r.json();if(j.error)alert(j.error);else $('refineMsg').textContent='Fetching CompsAPI…';compsStatus();}
+async function fetchComps(){const scopes={};state.candidates.forEach(c=>{const s=compScopes[c.key];if(!s||!s.picked)return;scopes[c.key]=s.mode==='both'?['new','all']:[s.mode];});if(!Object.keys(scopes).length){alert('Check at least one listing for CompsAPI.');return;}if(!confirm('Fetch CompsAPI sold comps using the checked scopes? Each checked condition uses one API request per candidate; LLM checks for those candidates will be cleared.'))return;const r=await fetch('/api/comps',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({scopes})});const j=await r.json();if(j.error)alert(j.error);else $('refineMsg').textContent='Fetching CompsAPI…';compsStatus();}
 async function compsStatus(){try{const r=await fetch('/api/comps/status',{cache:'no-store'});const j=await r.json();const running=j.status==='running';$('fetchComps').disabled=running;$('refineSelected').disabled=running||$('refineSelected').disabled;$('refineNew').disabled=running||$('refineNew').disabled;$('refineMsg').textContent=running?'Fetching CompsAPI…':(j.message||$('refineMsg').textContent);if(j.status==='success')poll();}catch(e){}}
 $('fetchComps').onclick=fetchComps;
-function setVisibleScopes(which){visible.forEach(x=>compScopes[x.key]=which);render();}
-$('scopeNew').onclick=()=>setVisibleScopes({new:true,all:false});
-$('scopeAll').onclick=()=>setVisibleScopes({new:false,all:true});
-$('scopeClear').onclick=()=>setVisibleScopes({new:false,all:false});
+function setVisibleScopes(mode){visible.forEach(x=>{compScopes[x.key]={picked:true,mode};});render();}
+function clearVisibleScopes(){visible.forEach(x=>{const s=compScopes[x.key]||{picked:true,mode:'both'};s.picked=false;compScopes[x.key]=s;});render();}
+$('scopeNew').onclick=()=>setVisibleScopes('new');
+$('scopeAll').onclick=()=>setVisibleScopes('all');
+$('scopeClear').onclick=clearVisibleScopes;
 $('refineSelected').onclick=()=>runRefine('selected');
 $('refineNew').onclick=()=>runRefine('new');
 $('rows').addEventListener('change',async e=>{
@@ -778,11 +782,15 @@ $('rows').addEventListener('change',async e=>{
     const j=await r.json();
     if(j.error){alert(j.error);e.target.checked=!armed;}else{state.armed=j.armed||[];render();}
   }
-  if(e.target.matches('.scope-new')||e.target.matches('.scope-all')){
+  if(e.target.matches('.comps-pick')){
     const key=e.target.dataset.key;
-    const scope=compScopes[key]||{new:true,all:true};
-    if(e.target.matches('.scope-new'))scope.new=e.target.checked;else scope.all=e.target.checked;
-    compScopes[key]=scope;render();
+    const scope=compScopes[key]||{picked:true,mode:'both'};
+    scope.picked=e.target.checked;compScopes[key]=scope;render();
+  }
+  if(e.target.matches('.comps-scope')){
+    const key=e.target.dataset.key;
+    const scope=compScopes[key]||{picked:true,mode:'both'};
+    scope.mode=e.target.value;compScopes[key]=scope;render();
   }
   if(e.target.matches('.manual')){
     const key=e.target.dataset.key,file=e.target.value;

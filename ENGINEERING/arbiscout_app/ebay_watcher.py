@@ -236,6 +236,14 @@ def reprocess_thread(folder, downloads, staging, output):
             REPROCESSING = False
 
 
+def file_signature(path):
+    try:
+        stat = Path(path).stat()
+        return stat.st_mtime_ns, stat.st_size
+    except OSError:
+        return None
+
+
 def observations_fingerprint(observations):
     payload = [{key: observation.get(key) for key in
                 ("item_id", "title", "displayed_price", "sold_at", "price_status")}
@@ -836,6 +844,18 @@ def main(argv=None):
     initial_message = (f"Processed {len(initial_pages)} saved page(s) at startup"
                        if initial_pages else "Watching for saved files...")
     update_state(folder, downloads, staging, output, [], initial_message)
+    selection_path = output / "selection.json"
+    selection_signature = file_signature(selection_path)
+    if selection_path.is_file():
+        try:
+            selected_data = json.loads(selection_path.read_text(encoding="utf-8"))
+            selected_keys = {p.get("key") or p.get("url") or p.get("title")
+                             for p in selected_data.get("products", [])}
+            with LOCK:
+                ARMED.intersection_update(selected_keys)
+            save_armed(output)
+        except (OSError, ValueError):
+            pass
 
     url = f"http://127.0.0.1:{port}/"
     print("eBay capture console:", url, flush=True)
@@ -895,6 +915,27 @@ def main(argv=None):
                         if key in pending:
                             signature, _when, source = pending[key]
                             pending[key] = (signature, time.monotonic(), source)
+            signature_now = file_signature(selection_path)
+            if (signature_now and signature_now != selection_signature
+                    and not REPROCESSING and REFINE.get("status") != "running"):
+                selection_signature = signature_now
+                try:
+                    selected_data = json.loads(selection_path.read_text(encoding="utf-8"))
+                    selected_keys = {p.get("key") or p.get("url") or p.get("title")
+                                     for p in selected_data.get("products", [])}
+                    with LOCK:
+                        ARMED.intersection_update(selected_keys)
+                        REFINE.update({"status": "idle", "message": "", "started": None,
+                                       "finished": None, "result": None})
+                    save_armed(output)
+                    run_test.execute(ebay_pages=str(staging), reuse_retailer=True,
+                                     output=str(output), as_of=datetime.now(timezone.utc),
+                                     ebay_auto_match=True, keep_selection=KEEP_SELECTION,
+                                     manual_matches=MANUAL)
+                    merge_llm_refinement(output)
+                    last_message = "Selection changed; matches refreshed"
+                except Exception as exc:
+                    last_message = "Selection refresh failed: " + str(exc)[:300]
             update_state(folder, downloads, staging, output, [Path(k).name for k in pending], last_message)
             time.sleep(0.5)
     except KeyboardInterrupt:

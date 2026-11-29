@@ -64,6 +64,7 @@ def normalize_condition(value, title=""):
 
 
 def cache_key(query, condition):
+    condition = None if condition in (None, "all") else condition
     raw = json.dumps({"q": query, "condition": condition,
                       "days": DEFAULT_DAYS, "size": DEFAULT_SIZE},
                      sort_keys=True)
@@ -127,15 +128,18 @@ def observations_from_payload(payload, query_url, forced_condition=None):
 
 
 def fetch_candidate(product, cache_path=None, api_key=None, base_url=None,
-                    days=DEFAULT_DAYS, size=DEFAULT_SIZE, ttl=21600):
+                    days=DEFAULT_DAYS, size=DEFAULT_SIZE, ttl=21600,
+                    modes=("new", "all")):
     load_env()
     api_key = api_key or env("COMPS_API_KEY")
     base_url = base_url or env("COMPS_API_URL", "COMPS_API_BASE_URL") or DEFAULT_BASE
     if not api_key:
         raise RuntimeError("Missing COMPS_API_KEY in .env or the environment.")
     query = (product.get("ebay_query") or product.get("title") or "").strip()
-    if not query:
-        return [], {"query": "", "new_count": 0, "all_count": 0, "truncated": False}
+    mode_set = {str(mode).lower() for mode in (modes or [])}
+    if not query or not mode_set:
+        return [], {"query": query, "new_count": 0, "all_count": 0,
+                    "returned": 0, "truncated": False, "modes": sorted(mode_set)}
     cache = {}
     if cache_path:
         try:
@@ -147,35 +151,44 @@ def fetch_candidate(product, cache_path=None, api_key=None, base_url=None,
     all_key = cache_key(query, None)
     cached_new = cache.get(new_key)
     cached_all = cache.get(all_key)
-    if cached_new and cached_all and now - min(cached_new.get("ts", 0), cached_all.get("ts", 0)) < ttl:
-        new_payload = cached_new.get("data") or {}
-        all_payload = cached_all.get("data") or {}
-    else:
-        new_payload = request_sold(base_url, api_key, query, "new", days, size)
-        all_payload = request_sold(base_url, api_key, query, None, days, size)
-        cache[new_key] = {"ts": now, "data": new_payload}
-        cache[all_key] = {"ts": now, "data": all_payload}
+    def fetch_mode(mode):
+        key = cache_key(query, mode)
+        cached = cache.get(key)
+        if cached and now - cached.get("ts", 0) < ttl:
+            return cached.get("data") or {}
+        data = request_sold(base_url, api_key, query, mode, days, size)
+        cache[key] = {"ts": now, "data": data}
+        return data
+    new_payload = fetch_mode("new") if "new" in mode_set else {}
+    all_payload = fetch_mode("all") if "all" in mode_set else {}
+    if any(mode in mode_set for mode in ("new", "all")):
         if cache_path:
             Path(cache_path).parent.mkdir(parents=True, exist_ok=True)
             Path(cache_path).write_text(json.dumps(cache, indent=2, ensure_ascii=False) + "\n",
                                         encoding="utf-8")
-    new_rows = observations_from_payload(new_payload, f"{base_url}/v1/sold?q={query}", "NEW")
+    new_rows = observations_from_payload(new_payload, f"{base_url}/v1/sold?q={query}", "NEW") if new_payload else []
     new_ids = {row["item_id"] for row in new_rows}
-    all_rows = observations_from_payload(all_payload, f"{base_url}/v1/sold?q={query}")
-    by_id = {}
-    for row in all_rows:
-        if row["item_id"] in new_ids:
-            row["condition"] = "NEW"
-        by_id[row["item_id"]] = row
-    for row in new_rows:
-        by_id[row["item_id"]] = row
-    observations = list(by_id.values())
+    all_rows = observations_from_payload(all_payload, f"{base_url}/v1/sold?q={query}") if all_payload else []
+    if mode_set == {"new"}:
+        observations = new_rows
+    elif mode_set == {"all"}:
+        observations = all_rows
+    else:
+        by_id = {}
+        for row in all_rows:
+            if row["item_id"] in new_ids:
+                row["condition"] = "NEW"
+            by_id[row["item_id"]] = row
+        for row in new_rows:
+            by_id[row["item_id"]] = row
+        observations = list(by_id.values())
     return observations, {
         "query": query,
-        "new_count": int(new_payload.get("count") or len(new_rows)),
-        "all_count": int(all_payload.get("count") or len(all_rows)),
+        "new_count": int(new_payload.get("count") or len(new_rows)) if new_payload else 0,
+        "all_count": int(all_payload.get("count") or len(all_rows)) if all_payload else 0,
         "returned": len(observations),
         "truncated": bool(all_payload.get("next_page") or new_payload.get("next_page")),
+        "modes": sorted(mode_set),
     }
 
 

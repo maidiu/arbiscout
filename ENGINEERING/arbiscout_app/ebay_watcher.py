@@ -96,6 +96,7 @@ def load_state(output):
             "llm_refined": checked,
             "llm_checked": checked,
             "llm_summary": llm_summary,
+            "comps_modes": row.get("comps_modes") or ["new", "all"],
             "llm_pre_summary": llm_pre_summary,
             "llm_post_summary": llm_post_summary,
             "title": p.get("title"),
@@ -321,7 +322,29 @@ def reprocess_thread(folder, downloads, staging, output):
             REPROCESSING = False
 
 
-def comps_thread(folder, downloads, staging, output):
+def strip_new_fields(comparison):
+    for field in ("sold_low", "sold_high", "sold_mean", "historical_median",
+                  "typical_low", "typical_high", "retail_below_low",
+                  "retail_below_median", "retail_below_high", "gap_vs_low",
+                  "gap_vs_high"):
+        comparison[field] = None
+    comparison["sample_count"] = 0
+    comparison["gap"] = None
+    comparison["gap_percent"] = None
+    comparison["status"] = "GENERAL_ONLY"
+    comparison.setdefault("diagnostics", {})["usable"] = 0
+
+
+def strip_general_fields(comparison):
+    for field in list(comparison):
+        if field.startswith("general_"):
+            comparison[field] = 0 if field == "general_sample_count" else None
+    comparison["general_gap"] = None
+    comparison["general_gap_percent"] = None
+    comparison.setdefault("diagnostics", {})["general_usable"] = 0
+
+
+def comps_thread(folder, downloads, staging, output, scopes=None):
     global COMPS
     with LOCK:
         COMPS.update({"status": "running", "message": "Fetching CompsAPI sold comps...",
@@ -343,8 +366,16 @@ def comps_thread(folder, downloads, staging, output):
             key = product.get("key") or product.get("url") or product.get("title")
             with LOCK:
                 COMPS["message"] = f"CompsAPI {index}/{len(products)}: {product.get('title', '')[:80]}"
-            observations, meta = comps_api.fetch_candidate(product, cache_path=cache_path)
+            modes = scopes.get(key, []) if scopes is not None else ["new", "all"]
+            modes = [mode for mode in modes if mode in ("new", "all")]
+            if not modes:
+                continue
+            observations, meta = comps_api.fetch_candidate(product, cache_path=cache_path, modes=modes)
             comparison = ebay.qualify(product, observations, as_of=datetime.now(timezone.utc))
+            if "new" not in modes:
+                strip_new_fields(comparison)
+            if "all" not in modes:
+                strip_general_fields(comparison)
             existing = next((row for row in rows if row.get("retailer", {}).get("key") == key), {})
             record = {
                 "retailer": product,
@@ -354,6 +385,7 @@ def comps_thread(folder, downloads, staging, output):
                 "fixture_file": "CompsAPI",
                 "comparison": comparison,
                 "api_source": "CompsAPI",
+                "comps_modes": modes,
             }
             replaced = False
             for row_index, row in enumerate(rows):
@@ -557,7 +589,11 @@ small{color:#738197}.money{font-weight:700;white-space:nowrap}.count{color:#6b79
   <button id="next">Open next waiting eBay page</button>
   <button id="refineSelected">Run selected with DeepSeek</button>
   <button id="refineNew">Run all new with DeepSeek</button>
-  <button id="fetchComps">Fetch eBay comps</button><span id="refineMsg" class="count"></span>
+  <button id="fetchComps">Fetch eBay comps</button>
+  <button id="scopeNew" class="btn alt">Check all selected — NEW</button>
+  <button id="scopeAll" class="btn alt">Check all selected — ALL</button>
+  <button id="scopeClear" class="btn alt">Clear selected</button>
+  <span id="refineMsg" class="count"></span>
   <input id="q" type="search" placeholder="Filter by product name, model, price…">
   <select id="sort">
     <option value="discount">Highest % off</option>
@@ -589,7 +625,7 @@ small{color:#738197}.money{font-weight:700;white-space:nowrap}.count{color:#6b79
 <div class="tablewrap"><table><thead><tr>
 <th>#</th><th>Product</th><th>Current</th><th>Regular</th><th>% off</th><th>Savings</th>
 <th>eBay sold low</th><th>eBay sold high</th><th>Mean</th><th>Median</th><th>Typical 50%</th>
-<th>All-condition range / median</th><th>Retailer vs eBay</th><th>New sales</th><th>Observed</th><th>File / status</th><th>Match</th><th>LLM</th><th>Open</th>
+<th>All-condition range / median</th><th>Retailer vs eBay</th><th>New sales</th><th>Observed</th><th>File / status</th><th>Match</th><th>Comps</th><th>LLM</th><th>Open</th>
 </tr></thead><tbody id="rows"></tbody></table></div>
 </main>
 <script>
@@ -597,6 +633,7 @@ const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]));
 const usd=v=>v==null?'—':('$'+Number(v).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}));
 let state={candidates:[],captured:0,total:0,pending:[],armed:[]};
+let compScopes={};
 let visible=[];
 function cmpNull(a,b,dir){if(a==null&&b==null)return 0;if(a==null)return 1;if(b==null)return -1;return dir*(a-b);}
 function dateBounds(){
@@ -689,6 +726,10 @@ function render(){
     const manual=x.manual_file||'';
     const fileOptions=(state.files||[]).map(f=>`<option value="${esc(f.name)}" ${manual===f.name?'selected':''}>${esc(f.name)}</option>`).join('');
     const matchCell=`<select class="manual" data-key="${esc(x.key)}"><option value="">Auto</option>${fileOptions}</select>`;
+    const modes=x.comps_modes||['new','all'];
+    if(!compScopes[x.key])compScopes[x.key]={new:modes.includes('new'),all:modes.includes('all')};
+    const scope=compScopes[x.key];
+    const compsCell=`<label><input type="checkbox" class="scope-new" data-key="${esc(x.key)}" ${scope.new?'checked':''}> NEW</label><br><label><input type="checkbox" class="scope-all" data-key="${esc(x.key)}" ${scope.all?'checked':''}> ALL</label>`;
     const diag=x.diagnostics?`matched ${x.diagnostics.usable??0}; model rejected ${x.diagnostics.model_rejected??0}; condition rejected ${x.diagnostics.condition_rejected??0}; date rejected ${x.diagnostics.date_rejected??0}; unknown offers ${x.diagnostics.unknown_best_offer??0}${x.diagnostics.llm_exact!=null?`; LLM exact ${x.diagnostics.llm_exact}, removed ${x.diagnostics.llm_removed}`:''}`:'';
     return `<tr><td class="n">${rank}</td>
       <td class="item"><a href="${esc(x.retail_url)}" target="_blank" rel="noopener noreferrer"><b>${esc(x.title)}</b></a>${x.source?'<br><small>'+esc(x.source)+'</small>':''}${x.category?'<br><small>'+esc(x.category)+'</small>':''}${x.variant_count>1?'<br><small>'+x.variant_count+' variants</small>':''}${x.kroger_zip?'<br><small>ZIP '+esc(x.kroger_zip)+'</small>':''}</td>
@@ -700,9 +741,10 @@ function render(){
       <td>${vs}</td><td class="n">${x.sample_count??0}</td><td class="obs">${esc(obs)}</td>
       <td><small>${file}</small><br><small>${esc(x.status||'')}</small><br><small>${esc(x.ebay_status||'')}</small>${diag?'<br><small>'+esc(diag)+'</small>':''}</td>
       <td>${matchCell}</td>
+      <td>${compsCell}</td>
       <td>${llmCell}</td>
       <td><a class="btn" href="${esc(x.ebay_url)}" target="_blank" rel="noopener noreferrer">Open eBay</a></td></tr>`;
-  }).join('')||'<tr><td colspan="19">No candidates match the current filters. Try All dates or a different view.</td></tr>';
+  }).join('')||'<tr><td colspan="20">No candidates match the current filters. Try All dates or a different view.</td></tr>';
 }
 let manualFocused=false;
 $('rows').addEventListener('focusin',e=>{if(e.target.matches('.manual'))manualFocused=true;});
@@ -720,9 +762,13 @@ async function refineStatus(){
   catch(e){offline=true;if(pollTimer)clearInterval(pollTimer);if(refineTimer)clearInterval(refineTimer);$('refineMsg').textContent='Results server stopped.';}
 }
 async function runRefine(mode){const r=await fetch('/api/refine',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode})});const j=await r.json();if(j.error)alert(j.error);else $('refineMsg').textContent='Refining…';refineStatus();}
-async function fetchComps(){if(!confirm('Fetch CompsAPI sold comps for all current candidates? This replaces saved-HTML evidence and clears LLM checks for them. Uses 2 API requests per candidate.'))return;const r=await fetch('/api/comps',{method:'POST'});const j=await r.json();if(j.error)alert(j.error);else $('refineMsg').textContent='Fetching CompsAPI…';compsStatus();}
+async function fetchComps(){const scopes={};state.candidates.forEach(c=>{const s=compScopes[c.key]||{new:true,all:true};const modes=[];if(s.new)modes.push('new');if(s.all)modes.push('all');if(modes.length)scopes[c.key]=modes;});if(!Object.keys(scopes).length){alert('Check NEW, ALL, or both for at least one candidate.');return;}if(!confirm('Fetch CompsAPI sold comps using the checked scopes? Each checked condition uses one API request per candidate; LLM checks for those candidates will be cleared.'))return;const r=await fetch('/api/comps',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({scopes})});const j=await r.json();if(j.error)alert(j.error);else $('refineMsg').textContent='Fetching CompsAPI…';compsStatus();}
 async function compsStatus(){try{const r=await fetch('/api/comps/status',{cache:'no-store'});const j=await r.json();const running=j.status==='running';$('fetchComps').disabled=running;$('refineSelected').disabled=running||$('refineSelected').disabled;$('refineNew').disabled=running||$('refineNew').disabled;$('refineMsg').textContent=running?'Fetching CompsAPI…':(j.message||$('refineMsg').textContent);if(j.status==='success')poll();}catch(e){}}
 $('fetchComps').onclick=fetchComps;
+function setVisibleScopes(which){visible.forEach(x=>compScopes[x.key]=which);render();}
+$('scopeNew').onclick=()=>setVisibleScopes({new:true,all:false});
+$('scopeAll').onclick=()=>setVisibleScopes({new:false,all:true});
+$('scopeClear').onclick=()=>setVisibleScopes({new:false,all:false});
 $('refineSelected').onclick=()=>runRefine('selected');
 $('refineNew').onclick=()=>runRefine('new');
 $('rows').addEventListener('change',async e=>{
@@ -731,6 +777,12 @@ $('rows').addEventListener('change',async e=>{
     const r=await fetch('/api/arm',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key,armed})});
     const j=await r.json();
     if(j.error){alert(j.error);e.target.checked=!armed;}else{state.armed=j.armed||[];render();}
+  }
+  if(e.target.matches('.scope-new')||e.target.matches('.scope-all')){
+    const key=e.target.dataset.key;
+    const scope=compScopes[key]||{new:true,all:true};
+    if(e.target.matches('.scope-new'))scope.new=e.target.checked;else scope.all=e.target.checked;
+    compScopes[key]=scope;render();
   }
   if(e.target.matches('.manual')){
     const key=e.target.dataset.key,file=e.target.value;
@@ -889,6 +941,16 @@ class Handler(BaseHTTPRequestHandler):
                                               ensure_ascii=False),
                               "application/json; charset=utf-8")
         if self.path == "/api/comps":
+            scopes = body.get("scopes")
+            if scopes is not None:
+                if not isinstance(scopes, dict):
+                    return self._send(400, json.dumps({"error": "Invalid scopes."}),
+                                      "application/json; charset=utf-8")
+                scopes = {str(key): [m for m in modes if m in ("new", "all")]
+                          for key, modes in scopes.items() if isinstance(modes, list)}
+                if not any(scopes.values()):
+                    return self._send(400, json.dumps({"error": "Check NEW, ALL, or both first."}),
+                                      "application/json; charset=utf-8")
             with LOCK:
                 if COMPS.get("status") == "running":
                     return self._send(409, json.dumps({"error": "CompsAPI fetch already running."}),
@@ -904,7 +966,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, json.dumps({"error": "No selected output is ready."}),
                                   "application/json; charset=utf-8")
             threading.Thread(target=comps_thread,
-                             args=(folder, downloads, staging, output), daemon=True).start()
+                             args=(folder, downloads, staging, output, scopes), daemon=True).start()
             return self._send(202, json.dumps({"ok": True}), "application/json; charset=utf-8")
         if self.path == "/api/refine":
             mode = str(body.get("mode") or "selected").lower()

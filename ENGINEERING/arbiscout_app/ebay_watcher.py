@@ -525,8 +525,17 @@ let manualFocused=false;
 $('rows').addEventListener('focusin',e=>{if(e.target.matches('.manual'))manualFocused=true;});
 $('rows').addEventListener('focusout',e=>{if(e.target.matches('.manual'))manualFocused=false;});
 function manualSelectOpen(){return manualFocused||!!(document.activeElement&&document.activeElement.matches&&document.activeElement.matches('select.manual'));}
-async function poll(){if(manualSelectOpen())return;try{const r=await fetch('/api/state',{cache:'no-store'});state=await r.json();populateSources();populateCategories();render();}catch(e){}}
-async function refineStatus(){try{const r=await fetch('/api/refine/status',{cache:'no-store'});const j=await r.json();const running=j.status==='running';$('refineSelected').disabled=running;$('refineNew').disabled=running;$('refineMsg').textContent=running?'Refining…':(j.message||'');if(j.status==='success')poll();}catch(e){}}
+let pollTimer=null, refineTimer=null, offline=false;
+async function poll(){
+  if(offline||manualSelectOpen())return;
+  try{const r=await fetch('/api/state',{cache:'no-store'});state=await r.json();populateSources();populateCategories();render();}
+  catch(e){offline=true;if(pollTimer)clearInterval(pollTimer);if(refineTimer)clearInterval(refineTimer);$('refineMsg').textContent='Results server stopped.';}
+}
+async function refineStatus(){
+  if(offline)return;
+  try{const r=await fetch('/api/refine/status',{cache:'no-store'});const j=await r.json();const running=j.status==='running';$('refineSelected').disabled=running;$('refineNew').disabled=running;$('refineMsg').textContent=running?'Refining…':(j.message||'');if(j.status==='success')poll();}
+  catch(e){offline=true;if(pollTimer)clearInterval(pollTimer);if(refineTimer)clearInterval(refineTimer);$('refineMsg').textContent='Results server stopped.';}
+}
 async function runRefine(mode){const r=await fetch('/api/refine',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode})});const j=await r.json();if(j.error)alert(j.error);else $('refineMsg').textContent='Refining…';refineStatus();}
 $('refineSelected').onclick=()=>runRefine('selected');
 $('refineNew').onclick=()=>runRefine('new');
@@ -564,7 +573,7 @@ $('category').onchange=render;
 $('dateRange').onchange=()=>{$('customDates').style.display=$('dateRange').value==='custom'?'inline-flex':'none';render();};
 $('dateFrom').onchange=render;$('dateTo').onchange=render;
 $('sources').addEventListener('change',e=>{if(e.target.matches('input[type=checkbox]')){sourceChecked[e.target.value]=e.target.checked;render();}});
-poll();refineStatus();setInterval(poll,1500);setInterval(refineStatus,2000);
+poll();refineStatus();pollTimer=setInterval(poll,1500);refineTimer=setInterval(refineStatus,2000);
 </script></body></html>"""
 
 

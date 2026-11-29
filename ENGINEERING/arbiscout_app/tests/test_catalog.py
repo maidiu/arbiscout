@@ -6,6 +6,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import build_catalog
+import catalog_server
 import catalog_ui
 import run_test
 
@@ -58,6 +59,20 @@ class CatalogTests(unittest.TestCase):
         a = build_catalog.woot_family("Apple MJJ53AM/A Apple Watch Braided Solo Loop 40mm")
         b = build_catalog.woot_family("Apple MJJF3AM/A Apple Watch Braided Solo Loop 40mm")
         self.assertEqual(a, b)
+
+    def test_wipe_catalog_writes_backup_and_empty_listings(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "catalog.json").write_text(json.dumps(
+                {"generated_at": "x", "products": [{"title": "A"}, {"title": "B"}],
+                 "sources": ["A"], "categories": ["X"]}))
+            removed = catalog_server.wipe_catalog(root)
+            self.assertEqual(removed, 2)
+            self.assertTrue((root / "catalog_backup.json").is_file())
+            current = json.loads((root / "catalog.json").read_text())
+            self.assertEqual(current["products"], [])
+            self.assertEqual(current["sources"], [])
+            self.assertTrue((root / "index.html").is_file())
 
     def test_capture_links_present(self):
         catalog_html = catalog_ui.render_dashboard(

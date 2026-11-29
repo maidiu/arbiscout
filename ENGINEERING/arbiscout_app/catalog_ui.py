@@ -218,6 +218,7 @@ input[type=date]{padding:8px;border:1px solid #cfd9e4;border-radius:8px;backgrou
   <label>Top <input id="top" type="number" min="1" max="500" value="20"></label>
   <label>Page size <select id="pageSize"><option>20</option><option>50</option><option>100</option><option>200</option></select></label>
   <button id="build">Build top N selection</button>
+  <button id="wipe" class="btn alt">Wipe listings</button>
   <span id="msg" class="count"></span>
 </div>
 <div class="note" id="modeNote"></div>
@@ -366,6 +367,15 @@ $('pageSize').onchange=()=>{page=1;render();};
 $('prev').onclick=()=>{page=Math.max(1,page-1);render();};
 $('next').onclick=()=>{page++;render();};
 $('build').onclick=build;
+$('wipe').onclick=async()=>{
+  if(!DATA.live){alert('Wipe is available when Deals is served by the local catalog server.');return;}
+  if(!confirm('Wipe all listings from Deals? Source folders, saved eBay HTML, Results and LLM evidence are kept. Saved items will be cleared. Use Build catalog in the control room to restore.'))return;
+  $('msg').textContent='Wiping listings…';
+  try{const r=await fetch('/api/wipe',{method:'POST'});const j=await r.json();
+    if(!r.ok)throw new Error(j.error||'Wipe failed');
+    location.reload();
+  }catch(e){$('msg').textContent='Wipe failed: '+e;}
+};
 $('rows').addEventListener('click',e=>{const b=e.target.closest('.savebtn');if(!b)return;const p=DATA.products.find(x=>saveKey(x)===b.dataset.key);if(p)toggleSave(p);});
 $('savedPanel').addEventListener('click',e=>{const b=e.target.closest('[data-remove]');if(!b)return;const p=SAVED_ITEMS.find(x=>saveKey(x)===b.dataset.remove);if(p)toggleSave(p);});
 sourceBoxes();

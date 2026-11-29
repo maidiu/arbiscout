@@ -17,6 +17,7 @@ PAYLOAD = {}
 SAVED_ITEMS = []
 LOCK = threading.Lock()
 OUTPUT = Path("catalog")
+CATALOG_DIR = Path("catalog")
 
 
 def save_key(product):
@@ -33,6 +34,27 @@ def load_saved():
         SAVED_ITEMS = data.get("items", []) if isinstance(data, dict) else data
     except Exception:
         SAVED_ITEMS = []
+
+
+def wipe_catalog(catalog_dir):
+    catalog_dir = Path(catalog_dir)
+    catalog_file = catalog_dir / "catalog.json"
+    if not catalog_file.is_file():
+        return 0
+    try:
+        previous = json.loads(catalog_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        previous = {}
+    backup = catalog_dir / "catalog_backup.json"
+    backup.write_text(json.dumps(previous, indent=2, ensure_ascii=False) + "\n",
+                      encoding="utf-8")
+    empty = {"generated_at": datetime.now(timezone.utc).isoformat(),
+             "products": [], "sources": [], "categories": []}
+    catalog_file.write_text(json.dumps(empty, indent=2, ensure_ascii=False) + "\n",
+                            encoding="utf-8")
+    (catalog_dir / "index.html").write_text(catalog_ui.render_dashboard(empty, live=True),
+                                            encoding="utf-8")
+    return len(previous.get("products") or [])
 
 
 def write_saved():
@@ -102,9 +124,20 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, "Not found.")
 
     def do_POST(self):
+        global PAYLOAD
         try:
             length = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(length) or b"{}")
+            if self.path == "/api/wipe":
+                with LOCK:
+                    removed = wipe_catalog(CATALOG_DIR)
+                    SAVED_ITEMS.clear()
+                    write_saved()
+                    PAYLOAD = {"generated_at": datetime.now(timezone.utc).isoformat(),
+                               "products": [], "sources": [], "categories": []}
+                return self._send(200, json.dumps({"ok": True, "removed": removed},
+                                                  ensure_ascii=False),
+                                  "application/json; charset=utf-8")
             if self.path == "/api/save":
                 product = body.get("product") or {}
                 key = body.get("key") or save_key(product)
@@ -161,7 +194,9 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=8770)
     parser.add_argument("--no-open", action="store_true")
     args = parser.parse_args(argv)
-    catalog_file = Path(args.catalog) / "catalog.json"
+    global CATALOG_DIR
+    CATALOG_DIR = Path(args.catalog)
+    catalog_file = CATALOG_DIR / "catalog.json"
     if not catalog_file.is_file():
         raise SystemExit("No catalog.json. Run ./run_catalog.command or build_catalog.py first.")
     PAYLOAD = json.loads(catalog_file.read_text(encoding="utf-8"))

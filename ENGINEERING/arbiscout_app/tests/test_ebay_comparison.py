@@ -64,12 +64,39 @@ class EBayEvidenceTests(unittest.TestCase):
         self.assertEqual(rescued["sample_count"], 1)
         self.assertEqual(rescued["historical_median"], 600.0)
 
+    def test_no_model_brand_and_keyword_matches_ea_and_rejects_wrong_brand(self):
+        ea = {"key": "bestbuy:ea27", "title": "EA SPORTS College Football 27 - PlayStation 5",
+              "model": None, "ebay_query": "EA SPORTS College Football 27 - PlayStation 5",
+              "url": "https://www.bestbuy.com/product/ea-sports-college-football-27/1",
+              "current_price": 39.99, "regular_price": 69.99,
+              "discount_percent": 42.9, "savings": 30.0,
+              "price_conflict": False, "variant_conflict": False}
+        with tempfile.TemporaryDirectory() as temp:
+            fixtures = Path(temp)
+            (fixtures / "ea.html").write_text(
+                '<input id="gh-ac" value="EA SPORTS College Football 27 - PlayStation 5">'
+                + ''.join(sold_card(str(800000000000+i), "EA SPORTS College Football 27 - PlayStation 5",
+                                    'Nov 10, 2026', '35.00') for i in range(3)))
+            (fixtures / "insignia.html").write_text(
+                '<input id="gh-ac" value="Insignia - 50 Class F50 Series LED 4K UHD Smart Fire TV">'
+                + ''.join(sold_card(str(810000000000+i), "Insignia - 50 Class F50 Series LED 4K UHD Smart Fire TV",
+                                    'Nov 10, 2026', '200.00') for i in range(3)))
+            mapping, unmatched, scores = e.map_fixtures(fixtures, [ea])
+            self.assertEqual(mapping[0].name, "ea.html")
+            self.assertIn("insignia.html", unmatched)
+            observations, _ = e.parse_ebay_sold_html(
+                (fixtures / "ea.html").read_text(), e.search_url(ea["ebay_query"]))
+            result = e.qualify(ea, observations, datetime(2026, 11, 17, tzinfo=timezone.utc))
+            self.assertEqual(result["sample_count"], 3)
+            self.assertEqual(result["status"], "PROVISIONAL_SOLD_DISPLAY_COMPARISON")
+
     def test_condition_filter_rejects_pre_owned_open_box_and_unknown(self):
         page = ''.join([
             sold_card('700000000001', RETAIL['title'], 'Nov 10, 2026', '300.00', condition='Brand New'),
             sold_card('700000000002', RETAIL['title'], 'Nov 10, 2026', '250.00', condition='Pre-Owned'),
             sold_card('700000000003', RETAIL['title'], 'Nov 10, 2026', '260.00', condition='Open Box'),
             sold_card('700000000004', RETAIL['title'], 'Nov 10, 2026', '240.00', condition=''),
+            sold_card('700000000005', 'Remote Control for Sony WH-1000XM5', 'Nov 10, 2026', '19.99'),
         ])
         obs, _ = e.parse_ebay_sold_html(page, e.search_url('Sony'))
         result = e.qualify(RETAIL, obs, datetime(2026, 11, 17, tzinfo=timezone.utc))
@@ -77,6 +104,7 @@ class EBayEvidenceTests(unittest.TestCase):
         self.assertEqual(result['general_sample_count'], 4)
         self.assertIsNotNone(result['general_historical_median'])
         self.assertEqual(result['diagnostics']['condition_rejected'], 3)
+        self.assertEqual(result['diagnostics']['model_rejected'], 1)
 
     def test_changed_query_still_matches_by_sold_model(self):
         with tempfile.TemporaryDirectory() as temp:

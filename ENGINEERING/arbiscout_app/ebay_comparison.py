@@ -35,7 +35,7 @@ AGENT = 'ArbiScoutResearch/0.3 (read-only personal research)'
 PRICE = re.compile(r'\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)')
 DATE = re.compile(r'\b(?:sold|ended)\s*(?:on\s*)?((?:[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4})|(?:\d{1,2}/\d{1,2}/\d{2,4}))',re.I)
 BEST_OFFER = re.compile(r'best\s+offer\s+accepted|accepted\s+(?:a\s+)?best\s+offer|original\s+asking\s+price',re.I)
-BAD_MATCH = re.compile(r'\b(?:case only|for parts|repair only|empty box|replacement parts|no console|no laptop|read description|damaged|lot of \d+|bundle of \d+)\b',re.I)
+BAD_MATCH = re.compile(r'\b(?:case only|for parts|repair only|empty box|replacement parts|no console|no laptop|read description|damaged|lot of \d+|bundle of \d+|remote(?: control)?|replacement remote|cover|case|stand|mount|bracket|charger|cable|adapter|manual|instructions|power cord)\b',re.I)
 IGNORE_MODELS={'2026','2025','2024','2023','1080','2160','512gb','256gb','128gb','16gb','32gb','64gb','55inch','65inch','120hz','2k','4k','8k','wifi6'}
 MONEY_TOLERANCE=0.00001
 
@@ -91,8 +91,11 @@ def map_fixtures(fixture_dir,deals,threshold=0.7):
             key_word=_key_word(product.get('title') or '')
             brand=_brand(product.get('title') or '')
             sold_text=' '.join(sold_titles).lower()
+            query_text=_norm_title(query)
+            brand_in_query=bool(brand and _contains(brand,query_text))
+            key_in_query=bool(key_word and _contains(key_word,query_text))
             key_found=bool(not has_model and key_word and brand and sold_titles
-                           and _contains(brand,sold_text)
+                           and brand_in_query and key_in_query
                            and any(_contains(key_word,title.lower()) for title in sold_titles))
             key_score=1.0 if key_found else 0.0
             match_count=sum(1 for title in sold_titles if model_match(product,title)[0]) if sold_titles else 0
@@ -100,6 +103,8 @@ def map_fixtures(fixture_dir,deals,threshold=0.7):
                 score=1.0 if model_found else max(title_score,min(query_score,0.69))
             elif key_found:
                 score=1.0
+            elif brand and not brand_in_query:
+                score=min(max(query_score,title_score),0.69)
             else:
                 score=max(query_score,title_score)
             if score>best[0] or (score==best[0] and match_count>best[2].get('sold_match_count',0)):
@@ -190,9 +195,14 @@ def _contains(needle,haystack):
 
 def _key_word(title):
     brand=_brand(title)
-    for word in _distinctive_words(title):
-        if word!=brand and len(word)>=3:
-            return word
+    for word in re.findall(r'[a-z0-9]+',(title or '').lower()):
+        if word==brand or word in GENERIC_WORDS or not re.search(r'[a-z]',word):
+            continue
+        if len(word)<2 or _is_spec(word):
+            continue
+        if len(word)==2 and not re.fullmatch(r'[a-z]\d',word):
+            continue
+        return word
     return None
 
 
@@ -215,15 +225,15 @@ def model_match(retail,sale_title):
     capacity=re.search(r'(\d+(?:\.\d+)?)\s*cu\.?\s*ft',title,re.I)
     if capacity and not re.search(r'(?<!\d)'+re.escape(capacity.group(1))+r'(?!\d)',sold):
         return False,'capacity_mismatch'
+    brand=_brand(title)
+    brand_match=bool(brand and len(brand)>=2 and _contains(brand,sold))
+    words=_distinctive_words(title)
+    hits=[w for w in words if _contains(w,sold)]
+    if brand_match and len(hits)>=2:return True,'brand_and_word_match'
     tokens=model_candidates(title)
     matched=[t for t in tokens if _contains(t,sold)]
     if matched:return True,'tentative_model_token_match'
     if tokens:return False,'no_matching_model_token'
-    brand=_brand(title)
-    brand_match=bool(brand and len(brand)>=3 and _contains(brand,sold))
-    words=_distinctive_words(title)
-    hits=[w for w in words if _contains(w,sold)]
-    if brand_match and len(hits)>=2:return True,'brand_and_word_match'
     if not brand_match:return False,'no_verified_model_identifier'
     return False,'no_matching_model_token'
 

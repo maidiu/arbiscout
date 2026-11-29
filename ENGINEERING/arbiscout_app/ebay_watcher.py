@@ -21,6 +21,7 @@ import time
 import webbrowser
 from urllib.parse import urlparse
 
+import comps_api
 import ebay_comparison as ebay
 import run_test
 
@@ -29,6 +30,7 @@ STATE = {"folder": "", "downloads": "", "staging": "", "output": "",
          "armed": [], "files": [], "updated": "", "message": "",
          "message_until": 0}
 REFINE = {"status": "idle", "message": "", "started": None, "finished": None, "result": None}
+COMPS = {"status": "idle", "message": "", "started": None, "finished": None, "result": None}
 ARMED = set()
 MANUAL = {}
 KEEP_SELECTION = False
@@ -319,6 +321,77 @@ def reprocess_thread(folder, downloads, staging, output):
             REPROCESSING = False
 
 
+def comps_thread(folder, downloads, staging, output):
+    global COMPS
+    with LOCK:
+        COMPS.update({"status": "running", "message": "Fetching CompsAPI sold comps...",
+                      "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                      "finished": None, "result": None})
+        REFINE.update({"status": "idle", "message": "", "started": None,
+                       "finished": None, "result": None})
+    try:
+        selection = Path(output) / "selection.json"
+        products = json.loads(selection.read_text(encoding="utf-8")).get("products", [])
+        comparisons_path = Path(output) / "comparisons" / "comparisons.json"
+        observations_path = Path(output) / "comparisons" / "sold_observations.json"
+        llm_path = Path(output) / "comparisons" / "comparisons_llm.json"
+        rows = json.loads(comparisons_path.read_text(encoding="utf-8")) if comparisons_path.is_file() else []
+        all_observations = json.loads(observations_path.read_text(encoding="utf-8")) if observations_path.is_file() else []
+        cache_path = Path(output) / "comparisons" / "comps_cache.json"
+        reports = []
+        for index, product in enumerate(products, 1):
+            key = product.get("key") or product.get("url") or product.get("title")
+            with LOCK:
+                COMPS["message"] = f"CompsAPI {index}/{len(products)}: {product.get('title', '')[:80]}"
+            observations, meta = comps_api.fetch_candidate(product, cache_path=cache_path)
+            comparison = ebay.qualify(product, observations, as_of=datetime.now(timezone.utc))
+            existing = next((row for row in rows if row.get("retailer", {}).get("key") == key), {})
+            record = {
+                "retailer": product,
+                "ebay_search_url": f"https://www.ebay.com/sch/i.html?_nkw={product.get('ebay_query') or product.get('title')}",
+                "ebay_status": "PARSED_API" if observations else "NO_API_RESULTS",
+                "fixture_index": existing.get("fixture_index"),
+                "fixture_file": "CompsAPI",
+                "comparison": comparison,
+                "api_source": "CompsAPI",
+            }
+            replaced = False
+            for row_index, row in enumerate(rows):
+                if row.get("retailer", {}).get("key") == key:
+                    rows[row_index] = record
+                    replaced = True
+                    break
+            if not replaced:
+                rows.append(record)
+            all_observations = [o for o in all_observations if o.get("retailer_key") != key]
+            all_observations.extend([{**o, "retailer_key": key} for o in observations])
+            reports.append({"key": key, "title": product.get("title"), **meta,
+                            "sample_count": comparison.get("sample_count")})
+        comparisons_path.write_text(json.dumps(rows, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        observations_path.write_text(json.dumps(all_observations, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if llm_path.is_file():
+            try:
+                llm_rows = json.loads(llm_path.read_text(encoding="utf-8"))
+                llm_rows = [row for row in llm_rows if row.get("retailer", {}).get("key") not in
+                            {p.get("key") or p.get("url") or p.get("title") for p in products}]
+                llm_path.write_text(json.dumps(llm_rows, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            except (OSError, ValueError):
+                pass
+        summary = {"ok": True, "candidates": len(products),
+                   "queries": len(reports),
+                   "returned": sum(r.get("returned", 0) for r in reports),
+                   "reports": reports}
+        with LOCK:
+            COMPS.update({"status": "success", "message": f"Fetched CompsAPI for {len(products)} candidate(s)",
+                          "finished": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                          "result": summary})
+        update_state(folder, downloads, staging, output, [], f"CompsAPI fetched {len(products)} candidate(s)")
+    except Exception as exc:
+        with LOCK:
+            COMPS.update({"status": "failed", "message": str(exc)[:500],
+                          "finished": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+
+
 def file_signature(path):
     try:
         stat = Path(path).stat()
@@ -483,7 +556,8 @@ small{color:#738197}.money{font-weight:700;white-space:nowrap}.count{color:#6b79
 <div class="controls">
   <button id="next">Open next waiting eBay page</button>
   <button id="refineSelected">Run selected with DeepSeek</button>
-  <button id="refineNew">Run all new with DeepSeek</button><span id="refineMsg" class="count"></span>
+  <button id="refineNew">Run all new with DeepSeek</button>
+  <button id="fetchComps">Fetch eBay comps</button><span id="refineMsg" class="count"></span>
   <input id="q" type="search" placeholder="Filter by product name, model, price…">
   <select id="sort">
     <option value="discount">Highest % off</option>
@@ -646,6 +720,9 @@ async function refineStatus(){
   catch(e){offline=true;if(pollTimer)clearInterval(pollTimer);if(refineTimer)clearInterval(refineTimer);$('refineMsg').textContent='Results server stopped.';}
 }
 async function runRefine(mode){const r=await fetch('/api/refine',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode})});const j=await r.json();if(j.error)alert(j.error);else $('refineMsg').textContent='Refining…';refineStatus();}
+async function fetchComps(){if(!confirm('Fetch CompsAPI sold comps for all current candidates? This replaces saved-HTML evidence and clears LLM checks for them. Uses 2 API requests per candidate.'))return;const r=await fetch('/api/comps',{method:'POST'});const j=await r.json();if(j.error)alert(j.error);else $('refineMsg').textContent='Fetching CompsAPI…';compsStatus();}
+async function compsStatus(){try{const r=await fetch('/api/comps/status',{cache:'no-store'});const j=await r.json();const running=j.status==='running';$('fetchComps').disabled=running;$('refineSelected').disabled=running||$('refineSelected').disabled;$('refineNew').disabled=running||$('refineNew').disabled;$('refineMsg').textContent=running?'Fetching CompsAPI…':(j.message||$('refineMsg').textContent);if(j.status==='success')poll();}catch(e){}}
+$('fetchComps').onclick=fetchComps;
 $('refineSelected').onclick=()=>runRefine('selected');
 $('refineNew').onclick=()=>runRefine('new');
 $('rows').addEventListener('change',async e=>{
@@ -682,7 +759,7 @@ $('category').onchange=render;
 $('dateRange').onchange=()=>{$('customDates').style.display=$('dateRange').value==='custom'?'inline-flex':'none';render();};
 $('dateFrom').onchange=render;$('dateTo').onchange=render;
 $('sources').addEventListener('change',e=>{if(e.target.matches('input[type=checkbox]')){sourceChecked[e.target.value]=e.target.checked;render();}});
-poll();refineStatus();pollTimer=setInterval(poll,1500);refineTimer=setInterval(refineStatus,2000);
+poll();refineStatus();compsStatus();pollTimer=setInterval(poll,1500);refineTimer=setInterval(refineStatus,2000);setInterval(compsStatus,2000);
 </script></body></html>"""
 
 
@@ -717,6 +794,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/state":
             with LOCK:
                 body = json.dumps(STATE, ensure_ascii=False)
+            return self._send(200, body, "application/json; charset=utf-8")
+        if self.path == "/api/comps/status":
+            with LOCK:
+                body = json.dumps(COMPS, ensure_ascii=False)
             return self._send(200, body, "application/json; charset=utf-8")
         if self.path == "/api/refine/status":
             with LOCK:
@@ -807,6 +888,24 @@ class Handler(BaseHTTPRequestHandler):
                                                "manual": MANUAL.get(key, "")},
                                               ensure_ascii=False),
                               "application/json; charset=utf-8")
+        if self.path == "/api/comps":
+            with LOCK:
+                if COMPS.get("status") == "running":
+                    return self._send(409, json.dumps({"error": "CompsAPI fetch already running."}),
+                                      "application/json; charset=utf-8")
+                if REFINE.get("status") == "running":
+                    return self._send(409, json.dumps({"error": "LLM refinement is running."}),
+                                      "application/json; charset=utf-8")
+                output = STATE.get("output")
+                folder = STATE.get("folder")
+                downloads = STATE.get("downloads") or None
+                staging = STATE.get("staging")
+            if not output or not folder:
+                return self._send(400, json.dumps({"error": "No selected output is ready."}),
+                                  "application/json; charset=utf-8")
+            threading.Thread(target=comps_thread,
+                             args=(folder, downloads, staging, output), daemon=True).start()
+            return self._send(202, json.dumps({"ok": True}), "application/json; charset=utf-8")
         if self.path == "/api/refine":
             mode = str(body.get("mode") or "selected").lower()
             with LOCK:

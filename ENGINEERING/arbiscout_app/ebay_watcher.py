@@ -59,6 +59,7 @@ def load_state(output):
     candidates = []
     for row in rows:
         c = row["comparison"]
+        c2 = row.get("comps_comparison") or {}
         p = row["retailer"]
         refinement = row.get("llm_refinement") or {}
         checked = bool(row.get("llm_checked") or refinement)
@@ -128,6 +129,26 @@ def load_state(output):
             "general_typical_low": c.get("general_typical_low"),
             "general_typical_high": c.get("general_typical_high"),
             "general_sample_count": c.get("general_sample_count"),
+            "comps_status": row.get("comps_status"),
+            "comps_low": c2.get("sold_low"),
+            "comps_high": c2.get("sold_high"),
+            "comps_mean": c2.get("sold_mean"),
+            "comps_median": c2.get("historical_median"),
+            "comps_typical_low": c2.get("typical_low"),
+            "comps_typical_high": c2.get("typical_high"),
+            "comps_general_low": c2.get("general_sold_low"),
+            "comps_general_high": c2.get("general_sold_high"),
+            "comps_general_mean": c2.get("general_sold_mean"),
+            "comps_general_median": c2.get("general_historical_median"),
+            "comps_general_typical_low": c2.get("general_typical_low"),
+            "comps_general_typical_high": c2.get("general_typical_high"),
+            "comps_sample_count": c2.get("sample_count"),
+            "comps_general_sample_count": c2.get("general_sample_count"),
+            "comps_below_low": c2.get("retail_below_low"),
+            "comps_below_median": c2.get("retail_below_median"),
+            "comps_gap": c2.get("gap"),
+            "comps_gap_percent": c2.get("gap_percent"),
+            "comps_fetched_at": row.get("comps_fetched_at"),
             "below_low": c.get("retail_below_low"),
             "below_median": c.get("retail_below_median"),
             "gap": c.get("gap"),
@@ -350,16 +371,11 @@ def comps_thread(folder, downloads, staging, output, scopes=None):
         COMPS.update({"status": "running", "message": "Fetching CompsAPI sold comps...",
                       "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                       "finished": None, "result": None})
-        REFINE.update({"status": "idle", "message": "", "started": None,
-                       "finished": None, "result": None})
     try:
         selection = Path(output) / "selection.json"
         products = json.loads(selection.read_text(encoding="utf-8")).get("products", [])
         comparisons_path = Path(output) / "comparisons" / "comparisons.json"
-        observations_path = Path(output) / "comparisons" / "sold_observations.json"
-        llm_path = Path(output) / "comparisons" / "comparisons_llm.json"
         rows = json.loads(comparisons_path.read_text(encoding="utf-8")) if comparisons_path.is_file() else []
-        all_observations = json.loads(observations_path.read_text(encoding="utf-8")) if observations_path.is_file() else []
         cache_path = Path(output) / "comparisons" / "comps_cache.json"
         reports = []
         for index, product in enumerate(products, 1):
@@ -377,16 +393,26 @@ def comps_thread(folder, downloads, staging, output, scopes=None):
             if "all" not in modes:
                 strip_general_fields(comparison)
             existing = next((row for row in rows if row.get("retailer", {}).get("key") == key), {})
-            record = {
+            record = dict(existing)
+            record.update({
                 "retailer": product,
-                "ebay_search_url": f"https://www.ebay.com/sch/i.html?_nkw={product.get('ebay_query') or product.get('title')}",
-                "ebay_status": "PARSED_API" if observations else "NO_API_RESULTS",
-                "fixture_index": existing.get("fixture_index"),
-                "fixture_file": "CompsAPI",
-                "comparison": comparison,
-                "api_source": "CompsAPI",
+                "comps_comparison": comparison,
+                "comps_status": "PARSED_API" if observations else "NO_API_RESULTS",
+                "comps_fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "comps_modes": modes,
-            }
+                "comps_meta": meta,
+            })
+            if "comparison" not in record:
+                record["comparison"] = {
+                    "status": "INSUFFICIENT_VERIFIED_SALES", "sample_count": 0,
+                    "diagnostics": {}, "sold_low": None, "sold_high": None,
+                    "sold_mean": None, "historical_median": None,
+                    "typical_low": None, "typical_high": None,
+                    "general_sample_count": 0, "general_sold_low": None,
+                    "general_sold_high": None, "general_sold_mean": None,
+                    "general_historical_median": None, "general_typical_low": None,
+                    "general_typical_high": None,
+                }
             replaced = False
             for row_index, row in enumerate(rows):
                 if row.get("retailer", {}).get("key") == key:
@@ -395,20 +421,9 @@ def comps_thread(folder, downloads, staging, output, scopes=None):
                     break
             if not replaced:
                 rows.append(record)
-            all_observations = [o for o in all_observations if o.get("retailer_key") != key]
-            all_observations.extend([{**o, "retailer_key": key} for o in observations])
             reports.append({"key": key, "title": product.get("title"), **meta,
                             "sample_count": comparison.get("sample_count")})
         comparisons_path.write_text(json.dumps(rows, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        observations_path.write_text(json.dumps(all_observations, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        if llm_path.is_file():
-            try:
-                llm_rows = json.loads(llm_path.read_text(encoding="utf-8"))
-                llm_rows = [row for row in llm_rows if row.get("retailer", {}).get("key") not in
-                            {p.get("key") or p.get("url") or p.get("title") for p in products}]
-                llm_path.write_text(json.dumps(llm_rows, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            except (OSError, ValueError):
-                pass
         summary = {"ok": True, "candidates": len(products),
                    "queries": len(reports),
                    "returned": sum(r.get("returned", 0) for r in reports),
@@ -573,7 +588,7 @@ button,.btn{display:inline-block;padding:9px 13px;border-radius:8px;border:0;bac
 .btn.alt{background:#fff;color:#17508d;border:1px solid #b9cce2}.tablewrap{overflow:auto;border:1px solid #e2e8f0;border-radius:11px;background:#fff}
 table{border-collapse:collapse;width:100%;min-width:1500px}th{background:#eaf0f8;font-size:11px;color:#50617a;position:sticky;top:0;padding:10px;text-align:left;white-space:nowrap}
 td{border-top:1px solid #e9edf3;padding:10px;vertical-align:top;font-size:12px}tbody tr:hover{background:#f8fbff}
-td.n{white-space:nowrap;font-variant-numeric:tabular-nums}.item{min-width:240px}.good{color:#08734a;font-weight:750}.bad{color:#8b4626}.wait{color:#9a630e}td select{padding:4px;font-size:11px;max-width:220px}button.reset-llm{padding:2px 6px;font-size:10px;background:#fff;color:#17508d;border:1px solid #b9cce2;border-radius:5px;cursor:pointer}td.ctl{width:125px;min-width:110px;vertical-align:middle}.ctlrow{display:flex;gap:6px;align-items:center;flex-wrap:wrap}.ctlrow select{padding:3px 4px;font-size:10px;max-width:82px}.filecell{max-width:240px;white-space:normal;font-size:11px}.fname{display:block;max-width:230px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.matchcell{max-width:210px}
+td.n{white-space:nowrap;font-variant-numeric:tabular-nums}.item{min-width:240px}.good{color:#08734a;font-weight:750}.bad{color:#8b4626}.wait{color:#9a630e}td select{padding:4px;font-size:11px;max-width:220px}button.reset-llm{padding:2px 6px;font-size:10px;background:#fff;color:#17508d;border:1px solid #b9cce2;border-radius:5px;cursor:pointer}td.ctl{width:125px;min-width:110px;vertical-align:middle}.ctlrow{display:flex;gap:6px;align-items:center;flex-wrap:wrap}.ctlrow select{padding:3px 4px;font-size:10px;max-width:82px}.filecell{max-width:240px;white-space:normal;font-size:11px}.fname{display:block;max-width:230px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.matchcell{max-width:210px}.pricepair small{display:block;color:#1261bd;font-weight:650;font-size:10px;margin-top:2px}
 small{color:#738197}.money{font-weight:700;white-space:nowrap}.count{color:#6b798c;font-size:13px}.sources{display:flex;gap:8px;flex-wrap:wrap;align-items:center;background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:9px 12px;margin:10px 0}.sources strong{font-size:12px;color:#50617a}.sources label{font-size:13px;color:#2d3f52}
 @media(max-width:760px){.kpis{grid-template-columns:repeat(2,1fr)}}
 </style></head><body>
@@ -711,7 +726,7 @@ function render(){
   $('kMed').textContent=rows.filter(x=>x.below_median===true).length;
   $('paths').innerHTML='<b>Save into either:</b> '+esc(state.folder)+(state.downloads?' &nbsp;or&nbsp; '+esc(state.downloads):'')+
     '<br><small>Showing '+rows.length+' of '+state.total+' candidates · LLM checked '+state.candidates.filter(x=>x.llm_checked).length+' · output: '+esc(state.output)+'</small>'+
-    '<br><small>Any filename works; pages are matched by their eBay search query. Working copies: '+esc(state.staging)+'</small>';
+    '<br><small>Any filename works; pages are matched by their eBay search query. Price cells: top = saved/LLM, blue API = CompsAPI. Working copies: '+esc(state.staging)+'</small>';
   visible=rows;
   $('rows').innerHTML=rows.map((x,index)=>{
     const waiting=x.ebay_status==='NO_FIXTURE_FOR_PRODUCT'||x.ebay_status==='NO_MATCHING_FIXTURE';
@@ -734,15 +749,20 @@ function render(){
     const scope=compScopes[x.key];
     const compsCell=`<div class="ctlrow"><label><input type="checkbox" class="comps-pick" data-key="${esc(x.key)}" ${scope.picked?'checked':''}> Fetch</label><select class="comps-scope" data-key="${esc(x.key)}"><option value="both" ${scope.mode==='both'?'selected':''}>Both</option><option value="new" ${scope.mode==='new'?'selected':''}>NEW</option><option value="all" ${scope.mode==='all'?'selected':''}>ALL</option></select></div>`;
     const llmTitle=`pre ${x.llm_pre_summary||'—'}; post ${x.llm_post_summary||'—'}; ${x.llm_summary||''}`;
+    const pricePair=(saved,api)=>`<div class="pricepair"><span>${saved}</span><small>API ${api}</small></div>`;
+    const ap=value=>value==null?'—':usd(value);
+    const genPrimary=x.general_low==null?'—':`${usd(x.general_low)} – ${usd(x.general_high)}<br><small>median ${usd(x.general_median)} · n=${x.general_sample_count??0}</small>`;
+    const genApi=x.comps_general_low==null?'—':`${usd(x.comps_general_low)} – ${usd(x.comps_general_high)}<br><small>median ${usd(x.comps_general_median)} · n=${x.comps_general_sample_count??0}</small>`;
+    const apiVs=x.comps_below_low===true?'API below low':x.comps_below_median===true?'API below median':x.comps_below_median===false?'API at/above median':'API —';
     const diag=x.diagnostics?`matched ${x.diagnostics.usable??0}; model rejected ${x.diagnostics.model_rejected??0}; condition rejected ${x.diagnostics.condition_rejected??0}; date rejected ${x.diagnostics.date_rejected??0}; unknown offers ${x.diagnostics.unknown_best_offer??0}${x.diagnostics.llm_exact!=null?`; LLM exact ${x.diagnostics.llm_exact}, removed ${x.diagnostics.llm_removed}`:''}`:'';
     return `<tr><td class="n">${rank}</td>
       <td class="item"><a href="${esc(x.retail_url)}" target="_blank" rel="noopener noreferrer"><b>${esc(x.title)}</b></a>${x.source?'<br><small>'+esc(x.source)+'</small>':''}${x.category?'<br><small>'+esc(x.category)+'</small>':''}${x.variant_count>1?'<br><small>'+x.variant_count+' variants</small>':''}${x.kroger_zip?'<br><small>ZIP '+esc(x.kroger_zip)+'</small>':''}</td>
       <td class="n">${usd(x.retail_current)}</td><td class="n">${usd(x.retail_regular)}</td>
       <td class="n">${x.retail_discount==null?'—':x.retail_discount+'%'}</td><td class="n">${usd(x.retail_savings)}</td>
-      <td class="n">${usd(x.sold_low)}</td><td class="n">${usd(x.sold_high)}</td><td class="n">${usd(x.sold_mean)}</td><td class="n">${usd(x.median)}</td>
-      <td class="n">${x.typical_low==null?'—':usd(x.typical_low)+' – '+usd(x.typical_high)}</td>
-      <td class="n">${x.general_low==null?'—':usd(x.general_low)+' – '+usd(x.general_high)}<br><small>median ${usd(x.general_median)} · n=${x.general_sample_count??0}</small></td>
-      <td>${vs}</td><td class="n">${x.sample_count??0}</td><td class="obs">${esc(obs)}</td>
+      <td class="n">${pricePair(usd(x.sold_low),ap(x.comps_low))}</td><td class="n">${pricePair(usd(x.sold_high),ap(x.comps_high))}</td><td class="n">${pricePair(usd(x.sold_mean),ap(x.comps_mean))}</td><td class="n">${pricePair(usd(x.median),ap(x.comps_median))}</td>
+      <td class="n">${pricePair(x.typical_low==null?'—':usd(x.typical_low)+' – '+usd(x.typical_high),x.comps_typical_low==null?'—':usd(x.comps_typical_low)+' – '+usd(x.comps_typical_high))}</td>
+      <td class="n">${pricePair(genPrimary,genApi)}</td>
+      <td>${pricePair(vs,apiVs)}</td><td class="n">${pricePair(x.sample_count??0,x.comps_sample_count??0)}</td><td class="obs">${esc(obs)}</td>
       <td class="filecell" title="${esc(diag)}"><span class="fname">${file}</span><br><small>${esc(x.status||'')}</small><br><small>${esc(x.ebay_status||'')}</small></td>
       <td class="matchcell">${matchCell}</td>
       <td class="ctl">${compsCell}</td>
@@ -766,7 +786,7 @@ async function refineStatus(){
   catch(e){offline=true;if(pollTimer)clearInterval(pollTimer);if(refineTimer)clearInterval(refineTimer);$('refineMsg').textContent='Results server stopped.';}
 }
 async function runRefine(mode){const r=await fetch('/api/refine',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode})});const j=await r.json();if(j.error)alert(j.error);else $('refineMsg').textContent='Refining…';refineStatus();}
-async function fetchComps(){const scopes={};state.candidates.forEach(c=>{const s=compScopes[c.key];if(!s||!s.picked)return;scopes[c.key]=s.mode==='both'?['new','all']:[s.mode];});if(!Object.keys(scopes).length){alert('Check at least one listing for CompsAPI.');return;}if(!confirm('Fetch CompsAPI sold comps using the checked scopes? Each checked condition uses one API request per candidate; LLM checks for those candidates will be cleared.'))return;const r=await fetch('/api/comps',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({scopes})});const j=await r.json();if(j.error)alert(j.error);else $('refineMsg').textContent='Fetching CompsAPI…';compsStatus();}
+async function fetchComps(){const scopes={};state.candidates.forEach(c=>{const s=compScopes[c.key];if(!s||!s.picked)return;scopes[c.key]=s.mode==='both'?['new','all']:[s.mode];});if(!Object.keys(scopes).length){alert('Check at least one listing for CompsAPI.');return;}if(!confirm('Fetch CompsAPI sold comps using the checked scopes? Each checked condition uses one API request per candidate. CompsAPI prices will be added alongside saved/LLM prices; LLM checks are kept.'))return;const r=await fetch('/api/comps',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({scopes})});const j=await r.json();if(j.error)alert(j.error);else $('refineMsg').textContent='Fetching CompsAPI…';compsStatus();}
 async function compsStatus(){try{const r=await fetch('/api/comps/status',{cache:'no-store'});const j=await r.json();const running=j.status==='running';$('fetchComps').disabled=running;$('refineSelected').disabled=running||$('refineSelected').disabled;$('refineNew').disabled=running||$('refineNew').disabled;$('refineMsg').textContent=running?'Fetching CompsAPI…':(j.message||$('refineMsg').textContent);if(j.status==='success')poll();}catch(e){}}
 $('fetchComps').onclick=fetchComps;
 function setVisibleScopes(mode){visible.forEach(x=>{compScopes[x.key]={picked:true,mode};});render();}
